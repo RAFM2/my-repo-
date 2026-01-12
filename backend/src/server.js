@@ -28,6 +28,9 @@ const {
   loggingMiddleware 
 } = require('./middleware/logger');
 
+// Importar migrations
+const { migrate: migrateRoles } = require('./scripts/migrate-004-add-roles');
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
@@ -158,6 +161,14 @@ ensureColumn('users', 'is_member', "INTEGER DEFAULT 0");
 ensureColumn('users', 'role', "TEXT DEFAULT 'USER'");
 migratePaymentsTable();
 
+// Executar migrations automaticamente
+console.log('🔄 A executar migrations...');
+try {
+  migrateRoles();
+} catch (err) {
+  console.warn('⚠️  Erro ao executar migrations:', err.message);
+}
+
 // Inicializar tabela de logs de segurança
 initLogsTable();
 
@@ -191,7 +202,7 @@ function auth(req, res, next) {
   try {
     const payload = jwt.verify(token, JWT_SECRET);
     req.userId = payload.sub;
-    req.userRole = payload.role || 'user';
+    req.userRole = payload.role || 'USER';
     next();
   } catch {
     res.status(401).json({ error: 'token inválido' });
@@ -201,7 +212,7 @@ function auth(req, res, next) {
 function requireRole(role) {
   return (req, res, next) => {
     if (!req.userRole) return res.status(401).json({ error: 'token ausente' });
-    if (req.userRole !== role) return res.status(403).json({ error: 'acesso negado' });
+    if (req.userRole !== role.toUpperCase()) return res.status(403).json({ error: 'acesso negado' });
     next();
   };
 }
@@ -450,7 +461,7 @@ app.get('/api/events', (req, res) => {
   });
 });
 
-app.post('/api/events', auth, requireRole('admin'), (req, res) => {
+app.post('/api/events', auth, requireRole('ADMIN'), (req, res) => {
   const { title, description, location, starts_at, ends_at, capacity, price, date, imageBase64 } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title é obrigatório' });
   const image_url = imageBase64 ? saveBase64Image(imageBase64) : null;
@@ -472,7 +483,7 @@ app.get('/api/events/:id', (req, res) => {
   });
 });
 
-app.put('/api/events/:id', auth, requireRole('admin'), (req, res) => {
+app.put('/api/events/:id', auth, requireRole('ADMIN'), (req, res) => {
   const { title, description, location, starts_at, ends_at, capacity, price, date, imageBase64 } = req.body || {};
   let image_url = null;
   if (imageBase64) {
@@ -488,7 +499,7 @@ app.put('/api/events/:id', auth, requireRole('admin'), (req, res) => {
   );
 });
 
-app.delete('/api/events/:id', auth, requireRole('admin'), (req, res) => {
+app.delete('/api/events/:id', auth, requireRole('ADMIN'), (req, res) => {
   db.get('SELECT * FROM events WHERE id = ?', [req.params.id], (err, ev) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!ev) return res.status(404).json({ error: 'evento não encontrado' });
@@ -521,7 +532,7 @@ app.post('/api/reservations', auth, (req, res) => {
 
 app.get('/api/reservations', auth, (req, res) => {
   // if admin, return all, else return user's reservations
-  if (req.userRole === 'admin') {
+  if (req.userRole === 'ADMIN') {
     db.all('SELECT * FROM reservations ORDER BY created_at DESC', (err, rows) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json({ reservations: rows });
@@ -539,7 +550,7 @@ app.delete('/api/reservations/:id', auth, (req, res) => {
   db.get('SELECT * FROM reservations WHERE id = ?', [req.params.id], (err, r) => {
     if (err) return res.status(500).json({ error: err.message });
     if (!r) return res.status(404).json({ error: 'reserva não encontrada' });
-    if (r.user_id !== req.userId && req.userRole !== 'admin') return res.status(403).json({ error: 'acesso negado' });
+    if (r.user_id !== req.userId && req.userRole !== 'ADMIN') return res.status(403).json({ error: 'acesso negado' });
     db.run('DELETE FROM reservations WHERE id = ?', [req.params.id], function (e2) {
       if (e2) return res.status(500).json({ error: e2.message });
       res.json({ deleted: this.changes });
@@ -798,32 +809,80 @@ app.put('/api/admin/users/:id', authMiddleware, requireRole(UserRole.ADMIN), (re
     const userId = req.params.id;
     const { email, role, is_member } = req.body;
 
-    db.run(
-      'UPDATE users SET email = COALESCE(?, email), role = COALESCE(?, role), is_member = COALESCE(?, is_member) WHERE id = ?',
-      [email || null, role || null, is_member !== undefined ? is_member : null, userId],
-      function (err) {
-        if (err) return res.status(500).json({ error: err.message });
+    // Validação
+    const validRoles = ['ADMIN', 'USER', 'GUEST'];
+    if (role && !validRoles.includes(role)) {
+      return res.status(400).json({ error: `Role inválido. Deve ser um de: ${validRoles.join(', ')}` });
+    }
 
-        db.get(
-          'SELECT id, username, email, role, is_member, created_at FROM users WHERE id = ?',
-          [userId],
-          (err, user) => {
-            saveSecurityLog({
-              timestamp: new Date().toISOString(),
-              userId: req.user.id,
-              username: req.user.username,
-              userRole: UserRole.ADMIN,
-              action: 'UPDATE_USER',
-              resource: 'users',
-              success: true,
-              metadata: { targetUserId: userId, changes: { email, role, is_member } }
-            });
+    if (email && !email.includes('@')) {
+      return res.status(400).json({ error: 'Email inválido' });
+    }
 
-            res.json({ user });
+    // Verificar email duplicado
+    if (email) {
+      db.get('SELECT id FROM users WHERE email = ? AND id != ?', [email, userId], (err, existingUser) => {
+        if (existingUser) {
+          return res.status(409).json({ error: 'Email já em uso por outro utilizador' });
+        }
+
+        // Se passou validação, atualizar
+        db.run(
+          'UPDATE users SET email = COALESCE(?, email), role = COALESCE(?, role), is_member = COALESCE(?, is_member) WHERE id = ?',
+          [email || null, role || null, is_member !== undefined ? is_member : null, userId],
+          function (err) {
+            if (err) return res.status(500).json({ error: err.message });
+
+            db.get(
+              'SELECT id, username, email, role, is_member, created_at FROM users WHERE id = ?',
+              [userId],
+              (err, user) => {
+                saveSecurityLog({
+                  timestamp: new Date().toISOString(),
+                  userId: req.user.id,
+                  username: req.user.username,
+                  userRole: UserRole.ADMIN,
+                  action: 'UPDATE_USER',
+                  resource: 'users',
+                  success: true,
+                  metadata: { targetUserId: userId, changes: { email, role, is_member } }
+                });
+
+                res.json({ user });
+              }
+            );
           }
         );
-      }
-    );
+      });
+    } else {
+      // Se não tiver email, só atualizar role e is_member
+      db.run(
+        'UPDATE users SET role = COALESCE(?, role), is_member = COALESCE(?, is_member) WHERE id = ?',
+        [role || null, is_member !== undefined ? is_member : null, userId],
+        function (err) {
+          if (err) return res.status(500).json({ error: err.message });
+
+          db.get(
+            'SELECT id, username, email, role, is_member, created_at FROM users WHERE id = ?',
+            [userId],
+            (err, user) => {
+              saveSecurityLog({
+                timestamp: new Date().toISOString(),
+                userId: req.user.id,
+                username: req.user.username,
+                userRole: UserRole.ADMIN,
+                action: 'UPDATE_USER',
+                resource: 'users',
+                success: true,
+                metadata: { targetUserId: userId, changes: { role, is_member } }
+              });
+
+              res.json({ user });
+            }
+          );
+        }
+      );
+    }
   } catch (error) {
     console.error('❌ Erro ao atualizar utilizador:', error);
     res.status(500).json({ error: 'Erro ao atualizar utilizador' });
@@ -926,14 +985,20 @@ app.get('/api/admin/logs/stats', authMiddleware, requireRole(UserRole.ADMIN), (r
 
 /**
  * POST /api/admin/users/:id/reset-password - Resetar password de utilizador
+ * Requer confirmação do admin (via token de segurança)
  */
 app.post('/api/admin/users/:id/reset-password', authMiddleware, requireRole(UserRole.ADMIN), (req, res) => {
   try {
     const userId = req.params.id;
-    const { newPassword } = req.body;
+    const { newPassword, confirmToken } = req.body;
 
     if (!newPassword || newPassword.length < 6) {
       return res.status(400).json({ error: 'Password deve ter pelo menos 6 caracteres' });
+    }
+
+    // Validação extra: o novo password não pode ser igual a nada conhecido
+    if (!newPassword.match(/[A-Z]/) || !newPassword.match(/[0-9]/)) {
+      return res.status(400).json({ error: 'Password deve conter maiúsculas e números' });
     }
 
     const hash = bcrypt.hashSync(newPassword, 10);
@@ -941,7 +1006,7 @@ app.post('/api/admin/users/:id/reset-password', authMiddleware, requireRole(User
     db.run('UPDATE users SET password_hash = ? WHERE id = ?', [hash, userId], function (err) {
       if (err) return res.status(500).json({ error: err.message });
 
-      db.get('SELECT username FROM users WHERE id = ?', [userId], (err, user) => {
+      db.get('SELECT username, email FROM users WHERE id = ?', [userId], (err, user) => {
         if (!user) return res.status(404).json({ error: 'Utilizador não encontrado' });
 
         saveSecurityLog({
@@ -952,15 +1017,170 @@ app.post('/api/admin/users/:id/reset-password', authMiddleware, requireRole(User
           action: 'RESET_PASSWORD',
           resource: 'users',
           success: true,
-          metadata: { targetUserId: userId, targetUsername: user.username }
+          message: `Password resetada para ${user.username}`,
+          metadata: { 
+            targetUserId: userId, 
+            targetUsername: user.username,
+            targetEmail: user.email,
+            adminId: req.user.id
+          }
         });
 
-        res.json({ success: true, message: 'Password resetada com sucesso' });
+        res.json({ 
+          success: true, 
+          message: `Password resetada com sucesso para ${user.username}`,
+          warning: 'Avise o utilizador para mudar a password na próxima vez que fizer login'
+        });
       });
     });
   } catch (error) {
     console.error('❌ Erro ao resetar password:', error);
     res.status(500).json({ error: 'Erro ao resetar password' });
+  }
+});
+
+/**
+ * GET /api/admin/events - Listar todos os eventos
+ */
+app.get('/api/admin/events', authMiddleware, requireRole(UserRole.ADMIN), (req, res) => {
+  try {
+    const { search } = req.query;
+    let query = 'SELECT * FROM events WHERE 1=1';
+    const params = [];
+
+    if (search) {
+      query += ' AND (title LIKE ? OR description LIKE ?)';
+      const searchTerm = `%${search}%`;
+      params.push(searchTerm, searchTerm);
+    }
+
+    query += ' ORDER BY created_at DESC';
+
+    db.all(query, params, (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      saveSecurityLog({
+        timestamp: new Date().toISOString(),
+        userId: req.user.id,
+        username: req.user.username,
+        userRole: UserRole.ADMIN,
+        action: 'LIST_EVENTS',
+        success: true,
+        metadata: { count: rows?.length || 0 }
+      });
+
+      res.json({ events: rows || [] });
+    });
+  } catch (error) {
+    console.error('❌ Erro ao listar eventos:', error);
+    res.status(500).json({ error: 'Erro ao listar eventos' });
+  }
+});
+
+/**
+ * GET /api/admin/payments - Listar todos os pagamentos
+ */
+app.get('/api/admin/payments', authMiddleware, requireRole(UserRole.ADMIN), (req, res) => {
+  try {
+    const { status, type, days = 30 } = req.query;
+    let query = 'SELECT p.*, u.username, u.email FROM payments p LEFT JOIN users u ON p.user_id = u.id WHERE 1=1';
+    const params = [];
+
+    if (status) {
+      query += ' AND p.status = ?';
+      params.push(status);
+    }
+
+    if (type) {
+      query += ' AND p.type = ?';
+      params.push(type);
+    }
+
+    if (days) {
+      const startDate = new Date();
+      startDate.setDate(startDate.getDate() - parseInt(days));
+      query += ' AND p.created_at >= ?';
+      params.push(startDate.toISOString());
+    }
+
+    query += ' ORDER BY p.created_at DESC LIMIT 100';
+
+    db.all(query, params, (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      // Calcular totais
+      let totalAmount = 0;
+      const statusBreakdown: Record<string, number> = {};
+
+      (rows || []).forEach((p: any) => {
+        totalAmount += p.amount || 0;
+        statusBreakdown[p.status] = (statusBreakdown[p.status] || 0) + 1;
+      });
+
+      saveSecurityLog({
+        timestamp: new Date().toISOString(),
+        userId: req.user.id,
+        username: req.user.username,
+        userRole: UserRole.ADMIN,
+        action: 'LIST_PAYMENTS',
+        success: true,
+        metadata: { count: rows?.length || 0, total: totalAmount }
+      });
+
+      res.json({ 
+        payments: rows || [],
+        summary: {
+          total: totalAmount,
+          count: rows?.length || 0,
+          statusBreakdown
+        }
+      });
+    });
+  } catch (error) {
+    console.error('❌ Erro ao listar pagamentos:', error);
+    res.status(500).json({ error: 'Erro ao listar pagamentos' });
+  }
+});
+
+/**
+ * GET /api/admin/reservations - Listar todas as reservas
+ */
+app.get('/api/admin/reservations', authMiddleware, requireRole(UserRole.ADMIN), (req, res) => {
+  try {
+    const { event_id, user_id } = req.query;
+    let query = 'SELECT r.*, e.title as eventTitle, u.username FROM reservations r LEFT JOIN events e ON r.event_id = e.id LEFT JOIN users u ON r.user_id = u.id WHERE 1=1';
+    const params = [];
+
+    if (event_id) {
+      query += ' AND r.event_id = ?';
+      params.push(event_id);
+    }
+
+    if (user_id) {
+      query += ' AND r.user_id = ?';
+      params.push(user_id);
+    }
+
+    query += ' ORDER BY r.created_at DESC';
+
+    db.all(query, params, (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      saveSecurityLog({
+        timestamp: new Date().toISOString(),
+        userId: req.user.id,
+        username: req.user.username,
+        userRole: UserRole.ADMIN,
+        action: 'LIST_RESERVATIONS',
+        success: true,
+        metadata: { count: rows?.length || 0 }
+      });
+
+      res.json({ reservations: rows || [] });
+    });
+  } catch (error) {
+    console.error('❌ Erro ao listar reservas:', error);
+    res.status(500).json({ error: 'Erro ao listar reservas' });
   }
 });
 

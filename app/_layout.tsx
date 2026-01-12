@@ -13,6 +13,8 @@ import useColorScheme from "../hooks/useColorScheme";
 // componentes
 import MenuButton from "../components/MenuButton";
 import SideMenu from "../components/SideMenu";
+import { ErrorBoundary } from "../components/ErrorBoundary";
+import { Toast } from "../components/Toast";
 import { AuthProvider, useAuth } from "../context/AuthContext";
 
 SplashScreen.preventAutoHideAsync();
@@ -60,8 +62,11 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <PaperProvider>
           <AuthProvider>
-            <InnerLayout />
-            <StatusBar style="auto" />
+            <ErrorBoundary>
+              <InnerLayout />
+              <Toast />
+              <StatusBar style="auto" />
+            </ErrorBoundary>
           </AuthProvider>
         </PaperProvider>
       </SafeAreaProvider>
