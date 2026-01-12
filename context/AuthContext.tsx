@@ -2,11 +2,13 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { login as apiLogin, getMe, User } from "../services/api";
+import { UserRole } from "@/types/roles";
 
 type AuthContextType = {
   user: User | null;
   token: string | null;
   loading: boolean;
+  isLoading: boolean; // Alias para compatibilidade
   signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshMe: () => Promise<void>;
@@ -30,7 +32,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
           const me = await getMe(storedToken);
           setUser(me.user);
+          console.log('✅ Sessão recuperada:', { username: me.user?.username, role: me.user?.role });
+        } else {
+          console.log('ℹ️ Nenhuma sessão guardada');
         }
+      } catch (error) {
+        console.error('❌ Erro ao recuperar sessão:', error);
+        await AsyncStorage.removeItem("@auth_token");
       } finally {
         setLoading(false);
       }
@@ -39,17 +47,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // LOGIN
   async function signIn(email: string, password: string) {
-    const { token } = await apiLogin(email, password);
+    try {
+      const response = await apiLogin(email, password);
+      const { token: newToken, role, user: userData } = response;
 
-    await AsyncStorage.setItem("@auth_token", token);
-    setToken(token);
+      await AsyncStorage.setItem("@auth_token", newToken);
+      setToken(newToken);
 
-    const me = await getMe(token);
-    setUser(me.user);
+      // Usar dados do login ou buscar do /me
+      if (userData) {
+        setUser({ ...userData, role: role || UserRole.USER });
+        console.log('✅ Login bem-sucedido:', { username: userData.username, role: role || UserRole.USER });
+      } else {
+        const me = await getMe(newToken);
+        setUser(me.user);
+        console.log('✅ Login bem-sucedido:', { username: me.user?.username, role: me.user?.role });
+      }
+    } catch (error) {
+      console.error('❌ Erro no login:', error);
+      throw error;
+    }
   }
 
   // LOGOUT
   async function signOut() {
+    console.log('👋 Logout realizado');
     setUser(null);
     setToken(null);
     await AsyncStorage.removeItem("@auth_token");
@@ -57,12 +79,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   async function refreshMe() {
     if (!token) return;
-    const me = await getMe(token);
-    setUser(me.user);
+    try {
+      const me = await getMe(token);
+      setUser(me.user);
+      console.log('🔄 Dados do utilizador atualizados');
+    } catch (error) {
+      console.error('❌ Erro ao atualizar dados:', error);
+    }
   }
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, signIn, signOut, refreshMe }}>
+    <AuthContext.Provider 
+      value={{ 
+        user, 
+        token, 
+        loading, 
+        isLoading: loading, // Alias
+        signIn, 
+        signOut, 
+        refreshMe 
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
@@ -77,8 +114,18 @@ export function useAuth() {
   return ctx;
 }
 
-// Provide role-aware helper
+// Helpers para verificar roles
 export const useIsAdmin = () => {
   const { user } = useAuth();
-  return user?.role === 'admin';
+  return user?.role === UserRole.ADMIN;
+};
+
+export const useIsUser = () => {
+  const { user } = useAuth();
+  return user?.role === UserRole.USER || user?.role === UserRole.ADMIN;
+};
+
+export const useUserRole = () => {
+  const { user } = useAuth();
+  return user?.role || UserRole.GUEST;
 };

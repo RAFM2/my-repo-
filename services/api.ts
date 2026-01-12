@@ -42,7 +42,7 @@ export type User = {
   birthDate: string | null;
   citizenCard: string | null;
   created_at: string;
-  role?: "admin" | "user";
+  role?: "ADMIN" | "USER" | "GUEST";
   isMember?: boolean;
 };
 
